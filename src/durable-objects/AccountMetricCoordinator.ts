@@ -1,10 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
+import { getCloudflareMetricsClient } from "../cloudflare/client";
 import {
-	ACCOUNT_LEVEL_QUERIES,
-	getCloudflareMetricsClient,
-	ZONE_LEVEL_QUERIES,
-} from "../cloudflare/client";
-import { FREE_TIER_QUERIES } from "../cloudflare/queries";
+	ACTIVE_ZONE_COORDINATOR_QUERIES,
+	MAX_HOSTNAME_ALLOWLIST_SIZE,
+	selectActiveAccountCoordinatorQueries,
+} from "../cloudflare/collection-profile";
 import {
 	filterZonesByIds,
 	isFreeTierZone,
@@ -19,16 +19,8 @@ import { MetricExporter } from "./MetricExporter";
 
 const STATE_KEY = "state";
 
-// Account-scoped queries: all account-level + zone-batched (excludes zone-scoped REST queries)
-const ACCOUNT_SCOPED_QUERIES = [
-	...ACCOUNT_LEVEL_QUERIES,
-	...ZONE_LEVEL_QUERIES.filter(
-		(q) => q !== "ssl-certificates" && q !== "lb-weight-metrics",
-	),
-] as const;
-
 /**
- * Filters account-scoped queries based on account tier and config.
+ * Filters the active account-coordinated queries based on account tier and config.
  * Hostname metrics are excluded when the allowlist is empty or excludeHost is true
  * to avoid creating idle DOs that would alarm-cycle forever doing nothing.
  */
@@ -36,26 +28,19 @@ function getActiveAccountQueries(
 	config: ResolvedConfig,
 	isFreeTierAccount: boolean,
 ): readonly string[] {
+	const hostnameAllowlistSize = parseCommaSeparated(
+		config.hostMetricsAllowlist,
+	).size;
 	const hostnameEnabled =
-		parseCommaSeparated(config.hostMetricsAllowlist).size > 0 &&
+		hostnameAllowlistSize > 0 &&
+		hostnameAllowlistSize <= MAX_HOSTNAME_ALLOWLIST_SIZE &&
 		!config.excludeHost;
 
-	return ACCOUNT_SCOPED_QUERIES.filter((q) => {
-		if (
-			isFreeTierAccount &&
-			!FREE_TIER_QUERIES.includes(q as (typeof FREE_TIER_QUERIES)[number])
-		) {
-			return false;
-		}
-		if (q === "hostname-http-metrics" && !hostnameEnabled) {
-			return false;
-		}
-		return true;
+	return selectActiveAccountCoordinatorQueries({
+		isFreeTierAccount,
+		hostnameMetricsEnabled: hostnameEnabled,
 	});
 }
-
-// Zone-scoped REST queries (one DO per zone for parallelization and fault isolation)
-const ZONE_SCOPED_QUERIES = ["ssl-certificates", "lb-weight-metrics"] as const;
 
 type AccountMetricCoordinatorState = {
 	accountId: string;
@@ -262,7 +247,7 @@ export class AccountMetricCoordinator extends DurableObject<Env> {
 
 		const accountQueries = getActiveAccountQueries(config, isFreeTierAccount);
 
-		// Push zone context to account-scoped exporters AND initialize zone-scoped exporters concurrently
+		// Push zone context to active account exporters and initialize any active per-zone exporters.
 		await Promise.all([
 			// Account-scoped exporters
 			...accountQueries.map(async (query) => {
@@ -290,7 +275,7 @@ export class AccountMetricCoordinator extends DurableObject<Env> {
 			...(isFreeTierAccount
 				? []
 				: zones.flatMap((zone) =>
-						ZONE_SCOPED_QUERIES.map(async (query) => {
+						ACTIVE_ZONE_COORDINATOR_QUERIES.map(async (query) => {
 							try {
 								const exporter = await MetricExporter.get(
 									`zone:${zone.id}:${query}`,
@@ -319,7 +304,7 @@ export class AccountMetricCoordinator extends DurableObject<Env> {
 			account_scoped: accountQueries.length,
 			zone_scoped: isFreeTierAccount
 				? 0
-				: zones.length * ZONE_SCOPED_QUERIES.length,
+				: zones.length * ACTIVE_ZONE_COORDINATOR_QUERIES.length,
 		});
 	}
 
@@ -386,7 +371,7 @@ export class AccountMetricCoordinator extends DurableObject<Env> {
 			? []
 			: await Promise.all(
 					state.zones.flatMap((zone) =>
-						ZONE_SCOPED_QUERIES.map(async (query) => {
+						ACTIVE_ZONE_COORDINATOR_QUERIES.map(async (query) => {
 							try {
 								const exporter = await MetricExporter.get(
 									`zone:${zone.id}:${query}`,

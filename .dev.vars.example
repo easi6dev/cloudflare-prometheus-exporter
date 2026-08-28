@@ -1,0 +1,3 @@
+CLOUDFLARE_API_TOKEN=replace-with-cloudflare-analytics-read-token
+BASIC_AUTH_USER=replace-with-scrape-username
+BASIC_AUTH_PASSWORD=replace-with-a-strong-password

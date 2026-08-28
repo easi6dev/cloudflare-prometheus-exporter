@@ -5,6 +5,10 @@ import {
 	isAccountLevelQuery,
 	isZoneLevelQuery,
 } from "../cloudflare/client";
+import {
+	isActiveMetricQuery,
+	MAX_HOSTNAME_ALLOWLIST_SIZE,
+} from "../cloudflare/collection-profile";
 import { isPaidTierGraphQLQuery } from "../cloudflare/queries";
 import { runAlarmWithRecovery } from "../lib/alarm-recovery";
 import {
@@ -35,12 +39,6 @@ import {
 const STATE_KEY = "state";
 const ALARM_RECOVERY_DELAY_MS = 60 * 1000;
 
-/**
- * Maximum allowed hostnames in HOST_METRICS_ALLOWLIST.
- * Limits GraphQL variable size and prevents cardinality explosion.
- */
-const MAX_HOSTNAME_ALLOWLIST_SIZE = 50;
-
 const MetricExporterStateSchema = z.object({
 	// Core identity
 	scopeType: z.enum(["account", "zone"]),
@@ -66,6 +64,7 @@ const MetricExporterStateSchema = z.object({
 	lastRefresh: z.number(),
 	lastError: z.string().nullable(),
 	zoneRetryAfter: z.record(z.string(), z.number()).default({}),
+	profileDisabled: z.boolean().default(false),
 
 	// SSL cert cache (zone-scoped only)
 	lastSslFetch: z.number(),
@@ -79,6 +78,31 @@ type MetricFetchResult = {
 	failedScopes: ReadonlySet<string>;
 	zoneRetryAfter: Record<string, number>;
 };
+
+function metricQueryDisabledReason(
+	queryName: string,
+	accountId: string,
+	config: ResolvedConfig,
+): string | undefined {
+	if (!isActiveMetricQuery(queryName)) {
+		return "not in collection profile";
+	}
+	if (
+		accountId !== "" &&
+		parseCommaSeparated(config.cfFreeTierAccounts).has(accountId)
+	) {
+		return "account disabled by CF_FREE_TIER_ACCOUNTS";
+	}
+	if (queryName === "hostname-http-metrics") {
+		const allowlistSize = parseCommaSeparated(config.hostMetricsAllowlist).size;
+		if (allowlistSize === 0) return "hostname allowlist is empty";
+		if (allowlistSize > MAX_HOSTNAME_ALLOWLIST_SIZE) {
+			return `hostname allowlist exceeds ${MAX_HOSTNAME_ALLOWLIST_SIZE}`;
+		}
+		if (config.excludeHost) return "EXCLUDE_HOST disables hostname metrics";
+	}
+	return undefined;
+}
 
 /**
  * Durable Object that fetches and exports Prometheus metrics for a specific query scope.
@@ -197,6 +221,7 @@ export class MetricExporter extends DurableObject<Env> {
 			lastRefresh: 0,
 			lastError: null,
 			zoneRetryAfter: {},
+			profileDisabled: false,
 			lastSslFetch: 0,
 		};
 
@@ -233,6 +258,11 @@ export class MetricExporter extends DurableObject<Env> {
 
 		const isFirstContext =
 			state.zones.length === 0 && zones.length > 0 && state.lastRefresh === 0;
+		const queryEnabled =
+			metricQueryDisabledReason(state.queryName, accountId, config) ===
+			undefined;
+		const shouldStartAlarm =
+			queryEnabled && (isFirstContext || state.profileDisabled);
 
 		const updatedState: MetricExporterState = {
 			...state,
@@ -240,6 +270,7 @@ export class MetricExporter extends DurableObject<Env> {
 			accountName,
 			zones,
 			firewallRules,
+			profileDisabled: shouldStartAlarm || !queryEnabled,
 		};
 		await this.saveState(updatedState);
 		this.state = updatedState;
@@ -247,7 +278,7 @@ export class MetricExporter extends DurableObject<Env> {
 		logger.info("Zone context updated", { zone_count: zones.length });
 
 		// On first context push, fetch immediately then schedule recurring alarm
-		if (isFirstContext) {
+		if (shouldStartAlarm) {
 			await this.refreshWithTimeRange(timeRange, config, logger);
 		}
 	}
@@ -278,12 +309,18 @@ export class MetricExporter extends DurableObject<Env> {
 		}
 
 		const isFirstInit = state.zoneMetadata === null && state.lastRefresh === 0;
+		const queryEnabled =
+			metricQueryDisabledReason(state.queryName, accountId, config) ===
+			undefined;
+		const shouldStartAlarm =
+			queryEnabled && (isFirstInit || state.profileDisabled);
 
 		const updatedState: MetricExporterState = {
 			...state,
 			accountId,
 			accountName,
 			zoneMetadata: zone,
+			profileDisabled: shouldStartAlarm || !queryEnabled,
 		};
 		await this.saveState(updatedState);
 		this.state = updatedState;
@@ -291,7 +328,7 @@ export class MetricExporter extends DurableObject<Env> {
 		logger.info("Zone metadata set", { zone: zone.name });
 
 		// On first init, fetch immediately then schedule recurring alarm
-		if (isFirstInit) {
+		if (shouldStartAlarm) {
 			await this.refreshWithTimeRange(timeRange, config, logger);
 		}
 	}
@@ -349,6 +386,29 @@ export class MetricExporter extends DurableObject<Env> {
 	): Promise<void> {
 		const state = this.getState();
 
+		// Stop alarms for queries excluded by the fixed profile or current runtime
+		// config. Returning without scheduling makes this the final alarm cycle.
+		const disabledReason = metricQueryDisabledReason(
+			state.queryName,
+			state.accountId,
+			config,
+		);
+		if (disabledReason !== undefined) {
+			logger.info("Metric query disabled; stopping alarm", {
+				query: state.queryName,
+				reason: disabledReason,
+			});
+			if (!state.profileDisabled) {
+				const disabledState: MetricExporterState = {
+					...state,
+					profileDisabled: true,
+				};
+				await this.saveState(disabledState);
+				this.state = disabledState;
+			}
+			return;
+		}
+
 		// Skip if zone context not yet pushed (account-scoped needs zones)
 		if (state.scopeType === "account" && state.zones.length === 0) {
 			logger.info("Skipping refresh - no zone context yet");
@@ -379,6 +439,7 @@ export class MetricExporter extends DurableObject<Env> {
 
 		const client = getCloudflareMetricsClient(this.env);
 		let nextRefreshDelaySeconds = config.metricRefreshIntervalSeconds;
+		let refreshSucceeded = false;
 
 		try {
 			let result: MetricFetchResult;
@@ -424,6 +485,7 @@ export class MetricExporter extends DurableObject<Env> {
 			};
 			await this.saveState(refreshedState);
 			this.state = refreshedState;
+			refreshSucceeded = true;
 
 			logger.info("Refresh complete", {
 				metric_count: result.metrics.length,
@@ -448,6 +510,18 @@ export class MetricExporter extends DurableObject<Env> {
 		}
 
 		await this.scheduleNextAlarm(config, nextRefreshDelaySeconds);
+
+		// A previously disabled query becomes exportable only after both a fresh
+		// snapshot and its next alarm are safely persisted.
+		const currentState = this.getState();
+		if (refreshSucceeded && currentState.profileDisabled) {
+			const resumedState: MetricExporterState = {
+				...currentState,
+				profileDisabled: false,
+			};
+			await this.saveState(resumedState);
+			this.state = resumedState;
+		}
 	}
 
 	/**
@@ -740,6 +814,6 @@ export class MetricExporter extends DurableObject<Env> {
 	 */
 	async export(): Promise<MetricDefinition[]> {
 		const state = this.getState();
-		return state.metrics;
+		return state.profileDisabled ? [] : state.metrics;
 	}
 }
