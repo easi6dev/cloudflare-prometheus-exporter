@@ -74,6 +74,7 @@ function storedState(): Record<string, unknown> {
 		refreshInterval: 60,
 		lastRefresh: 0,
 		lastError: null,
+		profileDisabled: false,
 		lastSslFetch: 0,
 	};
 }
@@ -148,6 +149,261 @@ describe("MetricExporter state recovery", () => {
 		vi.unstubAllGlobals();
 	});
 
+	it("stops a legacy inactive query alarm without fetching or rescheduling", async () => {
+		const storage = new AlarmStorage();
+		storage.values.set("state", storedState());
+		const fetch = vi.fn<typeof globalThis.fetch>();
+		vi.stubGlobal("fetch", fetch);
+		const rateLimiter = { limit: vi.fn().mockResolvedValue({ success: true }) };
+		const { exporter, ready } = createExporter(storage, {
+			CLOUDFLARE_API_TOKEN: "token",
+			CONFIG_KV: { get: vi.fn().mockResolvedValue(null) },
+			CF_API_RATE_LIMITER: rateLimiter,
+		});
+		await ready;
+
+		await expect(exporter.alarm()).resolves.toBeUndefined();
+
+		expect(fetch).not.toHaveBeenCalled();
+		expect(rateLimiter.limit).not.toHaveBeenCalled();
+		expect(storage.setAlarm).not.toHaveBeenCalled();
+		expect(storage.values.get("state")).toMatchObject({
+			profileDisabled: true,
+		});
+	});
+
+	it("stops active query alarms for an account-wide free-tier override", async () => {
+		const storage = new AlarmStorage();
+		storage.values.set("state", {
+			...storedState(),
+			queryName: "http-metrics",
+			zones: [
+				{
+					id: "zone-id",
+					name: "example.com",
+					status: "active",
+					plan: { id: "paid", name: "Paid" },
+					account: { id: "account-id", name: "Account" },
+				},
+			],
+		});
+		const fetch = vi.fn<typeof globalThis.fetch>();
+		vi.stubGlobal("fetch", fetch);
+		const { exporter, ready } = createExporter(storage, {
+			CLOUDFLARE_API_TOKEN: "token",
+			CF_FREE_TIER_ACCOUNTS: "account-id",
+			CONFIG_KV: { get: vi.fn().mockResolvedValue(null) },
+			CF_API_RATE_LIMITER: {
+				limit: vi.fn().mockResolvedValue({ success: true }),
+			},
+		});
+		await ready;
+
+		await exporter.alarm();
+
+		expect(fetch).not.toHaveBeenCalled();
+		expect(storage.setAlarm).not.toHaveBeenCalled();
+		expect(storage.values.get("state")).toMatchObject({
+			profileDisabled: true,
+		});
+	});
+
+	it("stops hostname query alarms when the hostname allowlist is empty", async () => {
+		const storage = new AlarmStorage();
+		storage.values.set("state", {
+			...storedState(),
+			queryName: "hostname-http-metrics",
+		});
+		const fetch = vi.fn<typeof globalThis.fetch>();
+		vi.stubGlobal("fetch", fetch);
+		const { exporter, ready } = createExporter(storage, {
+			CLOUDFLARE_API_TOKEN: "token",
+			CONFIG_KV: { get: vi.fn().mockResolvedValue(null) },
+			CF_API_RATE_LIMITER: {
+				limit: vi.fn().mockResolvedValue({ success: true }),
+			},
+		});
+		await ready;
+
+		await exporter.alarm();
+
+		expect(fetch).not.toHaveBeenCalled();
+		expect(storage.setAlarm).not.toHaveBeenCalled();
+		expect(storage.values.get("state")).toMatchObject({
+			profileDisabled: true,
+		});
+	});
+
+	it("does not export stale metrics while a query is profile-disabled", async () => {
+		const storage = new AlarmStorage();
+		storage.values.set("state", {
+			...storedState(),
+			metrics: [
+				{
+					name: "cloudflare_zone_requests_total",
+					type: "counter",
+					help: "Requests",
+					values: [{ labels: {}, value: 123 }],
+				},
+			],
+			profileDisabled: true,
+		});
+		const { exporter, ready } = createExporter(storage);
+		await ready;
+
+		await expect(exporter.export()).resolves.toEqual([]);
+	});
+
+	it("keeps stale metrics disabled until a re-enabled query refresh succeeds", async () => {
+		const storage = new AlarmStorage();
+		const zone = {
+			id: "zone-id",
+			name: "example.com",
+			status: "active",
+			plan: { id: "paid", name: "Paid" },
+			account: { id: "account-id", name: "Account" },
+		};
+		storage.values.set("state", {
+			...storedState(),
+			queryName: "http-metrics",
+			zones: [zone],
+			metrics: [
+				{
+					name: "cloudflare_zone_requests_total",
+					type: "counter",
+					help: "Requests",
+					values: [{ labels: { zone: "example.com" }, value: 123 }],
+				},
+			],
+			lastRefresh: 1,
+			profileDisabled: true,
+		});
+		const fetch = vi
+			.fn<typeof globalThis.fetch>()
+			.mockRejectedValueOnce(new Error("Cloudflare temporarily unavailable"))
+			.mockResolvedValue(
+				new Response(
+					JSON.stringify({
+						data: {
+							viewer: {
+								zones: [
+									{
+										zoneTag: "zone-id",
+										httpRequests1mGroups: [{ sum: { requests: 7 } }],
+										firewallEventsAdaptiveGroups: [],
+									},
+								],
+							},
+						},
+					}),
+					{ headers: { "content-type": "application/json" } },
+				),
+			);
+		vi.stubGlobal("fetch", fetch);
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		const { exporter, ready } = createExporter(storage, {
+			CLOUDFLARE_API_TOKEN: "token",
+			CONFIG_KV: { get: vi.fn().mockResolvedValue(null) },
+			CF_API_RATE_LIMITER: {
+				limit: vi.fn().mockResolvedValue({ success: true }),
+			},
+		});
+		await ready;
+
+		await exporter.updateZoneContext(
+			"account-id",
+			"Account",
+			[zone],
+			{},
+			{
+				mintime: "2026-01-01T00:00:00.000Z",
+				maxtime: "2026-01-01T00:01:00.000Z",
+			},
+		);
+
+		expect(storage.values.get("state")).toMatchObject({
+			profileDisabled: true,
+			lastError: "GraphQL error: [Network] Cloudflare temporarily unavailable",
+		});
+		await expect(exporter.export()).resolves.toEqual([]);
+
+		await exporter.alarm();
+
+		expect(fetch).toHaveBeenCalledTimes(2);
+		expect(storage.setAlarm).toHaveBeenCalledTimes(2);
+		expect(storage.values.get("state")).toMatchObject({
+			profileDisabled: false,
+			lastError: null,
+		});
+		const metrics = await exporter.export();
+		const requests = metrics.find(
+			(metric) => metric.name === "cloudflare_zone_requests_total",
+		);
+		expect(requests?.values[0]?.value).toBe(7);
+	});
+
+	it("retries alarm bootstrap when a re-enabled query cannot schedule", async () => {
+		const storage = new AlarmStorage();
+		const zone = {
+			id: "zone-id",
+			name: "example.com",
+			status: "active",
+			plan: { id: "paid", name: "Paid" },
+			account: { id: "account-id", name: "Account" },
+		};
+		storage.values.set("state", {
+			...storedState(),
+			queryName: "http-metrics",
+			zones: [zone],
+			lastRefresh: 1,
+			profileDisabled: true,
+		});
+		storage.setAlarm.mockRejectedValueOnce(
+			new Error("alarm scheduling temporarily unavailable"),
+		);
+		const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(
+			async () =>
+				new Response(JSON.stringify({ data: { viewer: { zones: [] } } }), {
+					headers: { "content-type": "application/json" },
+				}),
+		);
+		vi.stubGlobal("fetch", fetch);
+		const rateLimiter = { limit: vi.fn().mockResolvedValue({ success: true }) };
+		const { exporter, ready } = createExporter(storage, {
+			CLOUDFLARE_API_TOKEN: "token",
+			CONFIG_KV: { get: vi.fn().mockResolvedValue(null) },
+			CF_API_RATE_LIMITER: rateLimiter,
+		});
+		await ready;
+
+		const updateContext = () =>
+			exporter.updateZoneContext(
+				"account-id",
+				"Account",
+				[zone],
+				{},
+				{
+					mintime: "2026-01-01T00:00:00.000Z",
+					maxtime: "2026-01-01T00:01:00.000Z",
+				},
+			);
+
+		await expect(updateContext()).rejects.toThrow(
+			"alarm scheduling temporarily unavailable",
+		);
+		expect(storage.values.get("state")).toMatchObject({
+			profileDisabled: true,
+		});
+
+		await expect(updateContext()).resolves.toBeUndefined();
+
+		expect(fetch).toHaveBeenCalledTimes(2);
+		expect(storage.setAlarm).toHaveBeenCalledTimes(2);
+		expect(storage.values.get("state")).toMatchObject({
+			profileDisabled: false,
+		});
+	});
+
 	it("does not double-count when the platform retries the same alarm window", async () => {
 		const storage = new AlarmStorage();
 		const zone = {
@@ -157,7 +413,11 @@ describe("MetricExporter state recovery", () => {
 			plan: { id: "paid", name: "Paid" },
 			account: { id: "account-id", name: "Account" },
 		};
-		storage.values.set("state", { ...storedState(), zones: [zone] });
+		storage.values.set("state", {
+			...storedState(),
+			queryName: "http-metrics",
+			zones: [zone],
+		});
 		storage.setAlarm
 			.mockRejectedValueOnce(new Error("ordinary alarm scheduling failed"))
 			.mockRejectedValueOnce(new Error("recovery alarm scheduling failed"));
@@ -166,15 +426,15 @@ describe("MetricExporter state recovery", () => {
 				JSON.stringify({
 					data: {
 						viewer: {
-							accounts: [
+							zones: [
 								{
-									workersInvocationsAdaptive: [
+									zoneTag: "zone-id",
+									httpRequests1mGroups: [
 										{
-											dimensions: { scriptName: "worker" },
-											sum: { requests: 42, errors: 0 },
-											quantiles: null,
+											sum: { requests: 42 },
 										},
 									],
+									firewallEventsAdaptiveGroups: [],
 								},
 							],
 						},
@@ -200,7 +460,7 @@ describe("MetricExporter state recovery", () => {
 
 		const metrics = await exporter.export();
 		const requests = metrics.find(
-			(metric) => metric.name === "cloudflare_worker_requests_total",
+			(metric) => metric.name === "cloudflare_zone_requests_total",
 		);
 		expect(requests?.values[0]?.value).toBe(42);
 	});

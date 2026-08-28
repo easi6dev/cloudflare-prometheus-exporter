@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { getCloudflareMetricsClient } from "../cloudflare/client";
+import { isActiveMetricName } from "../cloudflare/collection-profile";
 import { extractErrorInfo } from "../lib/errors";
 import { filterAccountsByIds, parseCommaSeparated } from "../lib/filters";
 import { createLogger, type Logger } from "../lib/logger";
@@ -224,7 +225,10 @@ export class MetricCoordinator extends DurableObject<Env> {
 		);
 
 		const metricsDenylist = parseCommaSeparated(config.metricsDenylist);
-		return serializeToPrometheus([...exporterMetrics, ...allMetrics], {
+		const profileMetrics = [...exporterMetrics, ...allMetrics].filter(
+			(metric) => isActiveMetricName(metric.name),
+		);
+		return serializeToPrometheus(profileMetrics, {
 			denylist: metricsDenylist,
 			excludeLabels: config.excludeHost ? new Set(["host"]) : undefined,
 		});

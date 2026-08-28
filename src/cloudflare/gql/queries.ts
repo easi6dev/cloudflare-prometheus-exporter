@@ -14,31 +14,16 @@ export const HTTPMetricsQuery = graphql(`
           limit: $limit
           filter: { datetime_geq: $mintime, datetime_lt: $maxtime }
         ) {
-          uniq {
-            uniques
-          }
           sum {
-            browserMap {
-              pageViews
-              uaBrowserFamily
-            }
             bytes
             cachedBytes
             cachedRequests
-            contentTypeMap {
-              bytes
-              requests
-              edgeResponseContentTypeName
-            }
             countryMap {
               bytes
               clientCountryName
               requests
               threats
             }
-            encryptedBytes
-            encryptedRequests
-            pageViews
             requests
             responseStatusMap {
               edgeResponseStatus
@@ -57,129 +42,8 @@ export const HTTPMetricsQuery = graphql(`
               clientSSLProtocol
               requests
             }
-            ipClassMap {
-              ipType
-              requests
-            }
-          }
-          dimensions {
-            datetime
           }
         }
-        firewallEventsAdaptiveGroups(
-          limit: $limit
-          filter: { datetime_geq: $mintime, datetime_lt: $maxtime }
-        ) {
-          count
-          dimensions {
-            action
-            source
-            ruleId
-            clientRequestHTTPHost
-            clientCountryName
-            botScore
-            botScoreSrcName
-          }
-        }
-      }
-    }
-  }
-`);
-
-export const HTTPMetricsQueryNoBots = graphql(`
-  query HTTPMetricsNoBots(
-    $zoneIDs: [string!]
-    $mintime: Time!
-    $maxtime: Time!
-    $limit: uint64!
-  ) {
-    viewer {
-      zones(filter: { zoneTag_in: $zoneIDs }) {
-        zoneTag
-        httpRequests1mGroups(
-          limit: $limit
-          filter: { datetime_geq: $mintime, datetime_lt: $maxtime }
-        ) {
-          uniq {
-            uniques
-          }
-          sum {
-            browserMap {
-              pageViews
-              uaBrowserFamily
-            }
-            bytes
-            cachedBytes
-            cachedRequests
-            contentTypeMap {
-              bytes
-              requests
-              edgeResponseContentTypeName
-            }
-            countryMap {
-              bytes
-              clientCountryName
-              requests
-              threats
-            }
-            encryptedBytes
-            encryptedRequests
-            pageViews
-            requests
-            responseStatusMap {
-              edgeResponseStatus
-              requests
-            }
-            threatPathingMap {
-              requests
-              threatPathingName
-            }
-            threats
-            clientHTTPVersionMap {
-              clientHTTPProtocol
-              requests
-            }
-            clientSSLMap {
-              clientSSLProtocol
-              requests
-            }
-            ipClassMap {
-              ipType
-              requests
-            }
-          }
-          dimensions {
-            datetime
-          }
-        }
-        firewallEventsAdaptiveGroups(
-          limit: $limit
-          filter: { datetime_geq: $mintime, datetime_lt: $maxtime }
-        ) {
-          count
-          dimensions {
-            action
-            source
-            ruleId
-            clientRequestHTTPHost
-            clientCountryName
-          }
-        }
-      }
-    }
-  }
-`);
-
-export const FirewallMetricsQuery = graphql(`
-  query FirewallMetrics(
-    $zoneIDs: [string!]
-    $mintime: Time!
-    $maxtime: Time!
-    $limit: uint64!
-  ) {
-    viewer {
-      zones(filter: { zoneTag_in: $zoneIDs }) {
-        zoneTag
         firewallEventsAdaptiveGroups(
           limit: $limit
           filter: { datetime_geq: $mintime, datetime_lt: $maxtime }
@@ -317,14 +181,9 @@ export const ColoMetricsQuery = graphql(`
           filter: { datetime_geq: $mintime, datetime_lt: $maxtime }
         ) {
           count
-          avg {
-            sampleInterval
-          }
           dimensions {
             clientRequestHTTPHost
             coloCode
-            datetime
-            originResponseStatus
           }
           sum {
             edgeResponseBytes

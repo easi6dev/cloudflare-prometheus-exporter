@@ -30,7 +30,6 @@ import {
 	HealthCheckMetricsQuery,
 	HostnameHttpMetricsQuery,
 	HTTPMetricsQuery,
-	HTTPMetricsQueryNoBots,
 	LoadBalancerMetricsQuery,
 	LogpushAccountMetricsQuery,
 	LogpushZoneMetricsQuery,
@@ -128,32 +127,22 @@ const WORKER_METRICS = {
 	CPU_TIME: "cloudflare_worker_cpu_time_seconds",
 	DURATION: "cloudflare_worker_duration_seconds",
 } as const;
-// ### API Call Summary
-//
-// Most zone-level request/bandwidth/threat metrics come from **a single GraphQL call** (`HTTPMetricsQuery`). Premium metrics require separate calls.
+// ### Active Collection API Call Summary
 //
 // | gql.tada Query | Metrics | Notes |
 // |----------------|---------|-------|
-// | `HTTPMetricsQuery` | ~27 | Core zone metrics + firewall + bot detection |
-// | `AdaptiveMetricsQuery` | 5 | Origin errors (4xx/5xx) + error rate |
-// | `EdgeCountryMetricsQuery` | 3 | Edge status by country/host + error rate |
+// | `HTTPMetricsQuery` | 14 | Selected core zone metrics + firewall events |
+// | `AdaptiveMetricsQuery` | 4 | Selected origin errors and latency |
+// | `EdgeCountryMetricsQuery` | 2 | Edge status by country/host + error rate |
 // | `ColoMetricsQuery` | 3 | Colo traffic |
 // | `ColoErrorMetricsQuery` | 3 | Colo errors |
-// | `RequestMethodMetricsQuery` | 1 | HTTP methods |
-// | `HealthCheckMetricsQuery` | 2 | Health checks |
-// | `WorkerTotalsQuery` | 4 | Account-level workers |
-// | `LoadBalancerMetricsQuery` | 2 | LB health/requests |
-// | `LogpushAccountMetricsQuery` | 1 | Account logpush |
-// | `LogpushZoneMetricsQuery` | 1 | Zone logpush |
-// | `MagicTransitMetricsQuery` | 4 | Tunnel health (active/healthy/failures/colos) |
 // | `OriginStatusMetricsQuery` | 1 | Origin status by country/host |
+// | `CacheMissMetricsQuery` | 1 | Cache-miss origin latency |
+// | `HostnameHttpMetricsQuery` | 9 | Conditional hostname traffic and latency |
 //
-// | SDK Call | Metrics | Notes |
-// |----------|---------|-------|
-// | `client.zones.list()` | 5 | Zone counts (total/filtered/processed) |
-// | `client.ssl.certificatePacks.list()` | 1 | Per-zone |
-// | `client.firewall.rules.list()` | - | Rule names for labels |
-//
+// Account/zone discovery and firewall rule-name enrichment use the SDK. Other
+// client methods are retained upstream collectors but are not scheduled by the
+// fixed collection profile.
 
 /**
  * Configuration for CloudflareMetricsClient.
@@ -1554,8 +1543,8 @@ export class CloudflareMetricsClient {
 	}
 
 	/**
-	 * Extracts ~27 metrics from HTTPMetricsQuery.
-	 * Including requests, bandwidth, threats, pageviews, uniques, firewall events, and bot detection.
+	 * Extracts the 14 HTTP metric families enabled by the collection profile.
+	 * Includes selected requests, bandwidth, threats, firewall, and cache metrics.
 	 *
 	 * @param zoneIds Zone IDs to query.
 	 * @param zones Zone metadata for label mapping.
@@ -1579,15 +1568,7 @@ export class CloudflareMetricsClient {
 			limit: this.config.queryLimit,
 		};
 
-		let result = await this.gql.query(HTTPMetricsQuery, queryVars);
-
-		// Fallback to query without bot fields if zone lacks Bot Management
-		if (result.error?.message.includes("does not have access to the field")) {
-			this.logger.warn(
-				"Bot fields unavailable for some zones, retrying without bot metrics",
-			);
-			result = await this.gql.query(HTTPMetricsQueryNoBots, queryVars);
-		}
+		const result = await this.gql.query(HTTPMetricsQuery, queryVars);
 
 		// Safety net: free tier zones should be filtered upstream. Surface access
 		// failures so the exporter can back off rather than retry every minute.
@@ -1616,18 +1597,6 @@ export class CloudflareMetricsClient {
 			type: "gauge",
 			values: [],
 		};
-		const requestsSsl: MetricDefinition = {
-			name: "cloudflare_zone_requests_ssl_encrypted_total",
-			help: "SSL encrypted requests",
-			type: "counter",
-			values: [],
-		};
-		const requestsContentType: MetricDefinition = {
-			name: "cloudflare_zone_requests_content_type_total",
-			help: "Requests by content type",
-			type: "counter",
-			values: [],
-		};
 		const requestsCountry: MetricDefinition = {
 			name: "cloudflare_zone_requests_country_total",
 			help: "Requests by country",
@@ -1642,13 +1611,6 @@ export class CloudflareMetricsClient {
 			type: "counter",
 			values: [],
 		};
-		const requestsBrowser: MetricDefinition = {
-			name: "cloudflare_zone_requests_browser_map_page_views_total",
-			help: "Page views by browser family",
-			type: "counter",
-			values: [],
-		};
-
 		const bandwidthTotal: MetricDefinition = {
 			name: "cloudflare_zone_bandwidth_total",
 			help: "Total bandwidth bytes",
@@ -1658,18 +1620,6 @@ export class CloudflareMetricsClient {
 		const bandwidthCached: MetricDefinition = {
 			name: "cloudflare_zone_bandwidth_cached_total",
 			help: "Cached bandwidth bytes",
-			type: "counter",
-			values: [],
-		};
-		const bandwidthSsl: MetricDefinition = {
-			name: "cloudflare_zone_bandwidth_ssl_encrypted_total",
-			help: "SSL encrypted bandwidth bytes",
-			type: "counter",
-			values: [],
-		};
-		const bandwidthContentType: MetricDefinition = {
-			name: "cloudflare_zone_bandwidth_content_type_total",
-			help: "Bandwidth by content type",
 			type: "counter",
 			values: [],
 		};
@@ -1699,29 +1649,9 @@ export class CloudflareMetricsClient {
 			values: [],
 		};
 
-		const pageviewsTotal: MetricDefinition = {
-			name: "cloudflare_zone_pageviews_total",
-			help: "Total pageviews",
-			type: "counter",
-			values: [],
-		};
-		const uniquesTotal: MetricDefinition = {
-			name: "cloudflare_zone_uniques_total",
-			help: "Unique visitors",
-			type: "counter",
-			values: [],
-		};
-
 		const firewallEvents: MetricDefinition = {
 			name: "cloudflare_zone_firewall_events_total",
 			help: "Firewall events",
-			type: "counter",
-			values: [],
-		};
-
-		const requestsIpClass: MetricDefinition = {
-			name: "cloudflare_zone_requests_ip_class_total",
-			help: "Requests by IP classification",
 			type: "counter",
 			values: [],
 		};
@@ -1736,20 +1666,6 @@ export class CloudflareMetricsClient {
 		const requestsHttpVersion: MetricDefinition = {
 			name: "cloudflare_zone_requests_http_version_total",
 			help: "Requests by HTTP protocol version",
-			type: "counter",
-			values: [],
-		};
-
-		const botsDetected: MetricDefinition = {
-			name: "cloudflare_zone_firewall_bots_detected_total",
-			help: "Bot requests detected by score bucket",
-			type: "counter",
-			values: [],
-		};
-
-		const botByCountry: MetricDefinition = {
-			name: "cloudflare_zone_bot_requests_by_country_total",
-			help: "Bot requests by country",
 			type: "counter",
 			values: [],
 		};
@@ -1770,8 +1686,6 @@ export class CloudflareMetricsClient {
 			if (!group) continue;
 
 			const sum = group.sum;
-			const uniq = group.uniq;
-
 			// Basic metrics
 			if (sum?.requests != null) {
 				requestsTotal.values.push({ labels: baseLabels, value: sum.requests });
@@ -1780,12 +1694,6 @@ export class CloudflareMetricsClient {
 				requestsCached.values.push({
 					labels: baseLabels,
 					value: sum.cachedRequests,
-				});
-			}
-			if (sum?.encryptedRequests != null) {
-				requestsSsl.values.push({
-					labels: baseLabels,
-					value: sum.encryptedRequests,
 				});
 			}
 			if (sum?.bytes != null) {
@@ -1797,23 +1705,8 @@ export class CloudflareMetricsClient {
 					value: sum.cachedBytes,
 				});
 			}
-			if (sum?.encryptedBytes != null) {
-				bandwidthSsl.values.push({
-					labels: baseLabels,
-					value: sum.encryptedBytes,
-				});
-			}
 			if (sum?.threats != null) {
 				threatsTotal.values.push({ labels: baseLabels, value: sum.threats });
-			}
-			if (sum?.pageViews != null) {
-				pageviewsTotal.values.push({
-					labels: baseLabels,
-					value: sum.pageViews,
-				});
-			}
-			if (uniq?.uniques != null) {
-				uniquesTotal.values.push({ labels: baseLabels, value: uniq.uniques });
 			}
 
 			// Cache hit ratio
@@ -1824,20 +1717,6 @@ export class CloudflareMetricsClient {
 					labels: baseLabels,
 					value: cached / requests,
 				});
-			}
-
-			// Content type breakdown
-			for (const ct of sum?.contentTypeMap ?? []) {
-				const labels = {
-					...baseLabels,
-					content_type: ct.edgeResponseContentTypeName ?? "",
-				};
-				if (ct.requests != null) {
-					requestsContentType.values.push({ labels, value: ct.requests });
-				}
-				if (ct.bytes != null) {
-					bandwidthContentType.values.push({ labels, value: ct.bytes });
-				}
 			}
 
 			// Country breakdown
@@ -1870,32 +1749,12 @@ export class CloudflareMetricsClient {
 				});
 			}
 
-			// Browser breakdown
-			for (const b of sum?.browserMap ?? []) {
-				if (b.pageViews != null && b.pageViews > 0) {
-					requestsBrowser.values.push({
-						labels: { ...baseLabels, family: b.uaBrowserFamily ?? "" },
-						value: b.pageViews,
-					});
-				}
-			}
-
 			// Threat types
 			for (const t of sum?.threatPathingMap ?? []) {
 				if (t.requests != null && t.requests > 0) {
 					threatsType.values.push({
 						labels: { ...baseLabels, type: t.threatPathingName ?? "" },
 						value: t.requests,
-					});
-				}
-			}
-
-			// IP class breakdown
-			for (const ip of sum?.ipClassMap ?? []) {
-				if (ip.requests != null && ip.requests > 0) {
-					requestsIpClass.values.push({
-						labels: { ...baseLabels, ip_type: ip.ipType ?? "" },
-						value: ip.requests,
 					});
 				}
 			}
@@ -1926,7 +1785,7 @@ export class CloudflareMetricsClient {
 				}
 			}
 
-			// Firewall events and bot detection
+			// Firewall events
 			for (const fw of zoneData.firewallEventsAdaptiveGroups ?? []) {
 				const dim = fw.dimensions;
 				const ruleId = dim?.ruleId ?? "";
@@ -1945,29 +1804,6 @@ export class CloudflareMetricsClient {
 						},
 						value: count,
 					});
-
-					// Bot detection: score < 30 = likely bot
-					const botScore = dim?.botScore;
-					if (botScore != null && botScore < 30) {
-						const scoreBucket = botScore < 10 ? "0-9" : "10-29";
-
-						botsDetected.values.push({
-							labels: {
-								...baseLabels,
-								bot_score: scoreBucket,
-								detection_source: dim?.botScoreSrcName ?? "unknown",
-							},
-							value: count,
-						});
-
-						botByCountry.values.push({
-							labels: {
-								...baseLabels,
-								country: dim?.clientCountryName ?? "",
-							},
-							value: count,
-						});
-					}
 				}
 			}
 		}
@@ -1976,27 +1812,17 @@ export class CloudflareMetricsClient {
 		return [
 			requestsTotal,
 			requestsCached,
-			requestsSsl,
-			requestsContentType,
 			requestsCountry,
 			requestsStatus,
-			requestsBrowser,
-			requestsIpClass,
 			requestsSslProtocol,
 			requestsHttpVersion,
 			bandwidthTotal,
 			bandwidthCached,
-			bandwidthSsl,
-			bandwidthContentType,
 			bandwidthCountry,
 			threatsTotal,
 			threatsCountry,
 			threatsType,
-			pageviewsTotal,
-			uniquesTotal,
 			firewallEvents,
-			botsDetected,
-			botByCountry,
 			cacheHitRatio,
 		].filter((m) => m.values.length > 0);
 	}
@@ -2046,7 +1872,7 @@ export class CloudflareMetricsClient {
 		};
 		const originErrorRate: MetricDefinition = {
 			name: "cloudflare_zone_origin_error_rate",
-			help: "Origin error rate (4xx+5xx / total origin errors)",
+			help: "Selected origin 5xx share of selected origin 4xx and 5xx errors",
 			type: "gauge",
 			values: [],
 		};
